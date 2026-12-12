@@ -14,11 +14,7 @@ import { achievementService, MatchContext } from './achievementService';
 import { streakService } from './streakService';
 import { turboRankService } from './turboRankService';
 
-const GAME_MODE_NAMES: Record<number, string> = {
-  0: 'Unknown', 1: 'All Pick', 2: 'Captains Mode', 3: 'Random Draft',
-  4: 'Single Draft', 5: 'All Random', 8: 'Reverse Captains Mode',
-  16: 'Captains Draft', 22: 'All Draft', 23: 'Turbo', 24: 'Mutation',
-};
+import { gameModeName, isEventMatch } from '../utils/gameModes';
 
 function highestRecordedKey(counts: Record<string, number> | undefined): number {
   return Math.max(0, ...Object.entries(counts || {})
@@ -142,6 +138,8 @@ async function trackMatchForPlayer(
 ) {
   try {
     const summary = player.match;
+    // A PvE event loss isn't a Dota loss: keep it out of streaks and counters.
+    if (isEventMatch(fullMatch ?? summary)) return;
     const gameMode = Number(fullMatch?.game_mode ?? summary.game_mode);
     const isTurbo = gameMode === 23;
     const isRadiant = summary.player_slot < 128;
@@ -313,12 +311,12 @@ export async function checkNewMatches(client: Client, userDataService: UserDataS
 
   for (const [matchId, players] of recentMatches) {
     const postPlayers = players.filter((player) => player.shouldPost);
-    const isParsed = await isMatchParsed(matchId);
-    if (!isParsed) {
-      await requestMatchParse(matchId);
-      if (postPlayers.length > 0) {
-        await channel.send(`A parse request has been sent for match ${matchId}. More detailed stats will be available soon.`);
-      }
+    // OpenDota never parses event games, so asking only burns budget. For real
+    // matches the parse note rides in the match post's footer instead of being
+    // its own channel message.
+    let parseRequested = false;
+    if (!isEventMatch(players[0]?.match) && !(await isMatchParsed(matchId))) {
+      parseRequested = await requestMatchParse(matchId);
     }
 
     let matchDetailsData: any;
@@ -350,9 +348,9 @@ export async function checkNewMatches(client: Client, userDataService: UserDataS
     }
 
     if (postPlayers.length > 1) {
-      await displayCombinedScoreboard(matchId, postPlayers, channel);
+      await displayCombinedScoreboard(matchId, postPlayers, channel, parseRequested);
     } else if (postPlayers.length === 1) {
-      await displayMatchStats(postPlayers[0].discordId, postPlayers[0].steamId, postPlayers[0].match, channel);
+      await displayMatchStats(postPlayers[0].discordId, postPlayers[0].steamId, postPlayers[0].match, channel, parseRequested);
     }
   }
 
@@ -375,7 +373,15 @@ export async function getRecentStats(discordId: string, steamId: string, channel
   }
 }
 
-async function displayMatchStats(discordId: string, steamId: string, match: Match, channel: TextBasedChannel) {
+// Footer reads "Turbo • 23:31 • …" and Discord appends the start time in each
+// viewer's own timezone (the old "Match played on" text was the server's UTC).
+function matchFooter(matchData: any, parseRequested: boolean): string {
+  const parts = [gameModeName(matchData.game_mode), formatDuration(matchData.duration)];
+  if (parseRequested) parts.push('more stats once OpenDota parses it');
+  return parts.join(' • ');
+}
+
+async function displayMatchStats(discordId: string, steamId: string, match: Match, channel: TextBasedChannel, parseRequested = false) {
   try {
     const user = await channel.client.users.fetch(discordId);
     const heroName = await dotaDataService.getHeroName(match.hero_id);
@@ -403,13 +409,16 @@ async function displayMatchStats(discordId: string, steamId: string, match: Matc
       logger.error(`Failed to render scoreboard for match ${match.match_id}:`, boardError);
     }
 
+    const isEvent = isEventMatch(detailedMatch.data);
     const embed = new EmbedBuilder()
       .setColor(didWin ? '#66bb6a' : '#ef5350')
-      .setTitle(`Recent Match for ${user.username}`)
-      .setDescription(`**${didWin ? 'Victory' : 'Defeat'}** as **${heroName}**`)
+      .setTitle(isEvent ? `🎉 Event game for ${user.username}` : `Recent Match for ${user.username}`)
+      .setDescription(isEvent
+        ? `**${didWin ? 'Victory' : 'Defeat'}** as **${heroName}** • ${playerData.deaths ?? 0} death${playerData.deaths === 1 ? '' : 's'}`
+        : `**${didWin ? 'Victory' : 'Defeat'}** as **${heroName}**`)
       .setThumbnail(APIConstants.IMAGE_URL(heroName))
       .setTimestamp(new Date(detailedMatch.data.start_time * 1000))
-      .setFooter({ text: `Match played on ${new Date(detailedMatch.data.start_time * 1000).toLocaleString()}` })
+      .setFooter({ text: matchFooter(detailedMatch.data, parseRequested) })
       .setURL(`https://www.opendota.com/matches/${match.match_id}`);
 
     if (hasBoard) {
@@ -432,7 +441,7 @@ async function displayMatchStats(discordId: string, steamId: string, match: Matc
         { name: 'Team', value: isRadiant ? 'Radiant' : 'Dire', inline: true },
         { name: 'Match ID', value: `[${match.match_id}](https://www.opendota.com/matches/${match.match_id})`, inline: true },
         { name: 'Duration', value: formatDuration(detailedMatch.data.duration), inline: true },
-        { name: 'Game Mode', value: GAME_MODE_NAMES[Number(detailedMatch.data.game_mode)] || `Mode ${detailedMatch.data.game_mode ?? '?'}`, inline: true }
+        { name: 'Game Mode', value: gameModeName(detailedMatch.data.game_mode), inline: true }
       );
     }
 
@@ -447,7 +456,7 @@ async function displayMatchStats(discordId: string, steamId: string, match: Matc
   }
 }
 
-async function displayCombinedScoreboard(matchId: number, players: Array<{ steamId: string }>, channel: TextBasedChannel) {
+async function displayCombinedScoreboard(matchId: number, players: Array<{ steamId: string }>, channel: TextBasedChannel, parseRequested = false) {
   try {
     const response = await opendotaClient.get<Match>(`/matches/${matchId}`);
     const match = response.data;
@@ -465,10 +474,12 @@ async function displayCombinedScoreboard(matchId: number, players: Array<{ steam
 
     const embed = new EmbedBuilder()
       .setColor(registeredPlayerWon ? '#66bb6a' : '#ef5350')
-      .setTitle(`Match ${matchId} Summary`)
-      .setDescription(`**${match.radiant_win ? 'Radiant' : 'Dire'} Victory**`)
+      .setTitle(isEventMatch(match) ? `🎉 Event game ${matchId}` : `Match ${matchId} Summary`)
+      .setDescription(isEventMatch(match)
+        ? `**${match.radiant_win ? 'Victory' : 'Defeat'}** • ${(match as any).dire_score ?? 0} team deaths`
+        : `**${match.radiant_win ? 'Radiant' : 'Dire'} Victory**`)
       .setTimestamp(new Date(match.start_time * 1000))
-      .setFooter({ text: `Match ID: ${matchId}` })
+      .setFooter({ text: matchFooter(match, parseRequested) })
       .setURL(`https://www.opendota.com/matches/${matchId}`);
     if (planGrades.length) {
       embed.addFields({ name: 'Coach Check-In', value: planGrades.join('\n').slice(0, 1024), inline: false });

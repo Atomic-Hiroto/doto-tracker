@@ -3,11 +3,7 @@ import { dotaDataService } from './dotaDataService';
 import { APIConstants } from '../constants';
 import { MatchRankDisplay, resolveMatchRankDisplay } from './rankDisplayService';
 
-const SCOREBOARD_GAME_MODES: Record<number, string> = {
-    0: 'Unknown', 1: 'All Pick', 2: 'Captains Mode', 3: 'Random Draft',
-    4: 'Single Draft', 5: 'All Random', 8: 'Reverse Captains Mode',
-    16: 'Captains Draft', 22: 'All Draft', 23: 'Turbo', 24: 'Mutation',
-};
+import { gameModeName, isEventMatch } from '../utils/gameModes';
 
 export interface DataPoint {
     label: string;
@@ -329,16 +325,20 @@ export interface ScoreboardTeam {
 export async function renderMatchScoreboard(
     radiant: ScoreboardTeam,
     dire: ScoreboardTeam,
-    opts: { matchId: number; durationSec: number; mode: string; lobbyRankLabel?: string; visibleRankCount?: number; detailed?: boolean },
+    opts: { matchId: number; durationSec: number; mode: string; lobbyRankLabel?: string; visibleRankCount?: number; totalPlayers?: number; detailed?: boolean; event?: boolean },
 ): Promise<Buffer> {
     const detailed = opts.detailed === true;
+    // Event games are PvE: the party is one team against bots, so draw only the
+    // teams that have players and show deaths instead of an all-zero K/D/A.
+    const event = opts.event === true;
+    const teams = [radiant, dire].filter((team) => !event || team.players.length > 0);
     const W = detailed ? 1200 : 940;
     const HEADER_H = 72;
     const TEAM_HEADER_H = 30;
     const ROW_H = detailed ? 58 : 46;
     const GAP = 14;
     const teamBlockH = (team: ScoreboardTeam) => TEAM_HEADER_H + team.players.length * ROW_H;
-    const H = HEADER_H + teamBlockH(radiant) + GAP + teamBlockH(dire) + 16;
+    const H = HEADER_H + teams.reduce((sum, team, i) => sum + teamBlockH(team) + (i > 0 ? GAP : 0), 0) + 16;
 
     const canvas = createCanvas(W, H);
     const ctx = canvas.getContext('2d');
@@ -354,17 +354,25 @@ export async function renderMatchScoreboard(
     ctx.font = 'bold 22px sans-serif';
     ctx.textAlign = 'left';
     const winner = radiant.won ? radiant.name : dire.name;
-    ctx.fillText(`Match #${opts.matchId} — ${winner} Victory`, 22, 34);
+    ctx.fillText(
+        event
+            ? `Match #${opts.matchId} — ${opts.mode} ${radiant.won ? 'Victory' : 'Defeat'}`
+            : `Match #${opts.matchId} — ${winner} Victory`,
+        22, 34,
+    );
 
     const m = Math.floor(opts.durationSec / 60);
     const s = opts.durationSec % 60;
     ctx.font = '14px sans-serif';
     ctx.fillStyle = '#9aa0c0';
     const rankSummary = opts.lobbyRankLabel
-        ? `  •  Avg ${opts.lobbyRankLabel}${opts.visibleRankCount ? ` (${opts.visibleRankCount}/10 ranks)` : ''}`
+        ? `  •  Avg ${opts.lobbyRankLabel}${opts.visibleRankCount ? ` (${opts.visibleRankCount}/${opts.totalPlayers || 10} ranks)` : ''}`
         : '';
+    const scoreText = event
+        ? `${dire.score} team death${dire.score === 1 ? '' : 's'}`
+        : `${radiant.score}–${dire.score}`;
     ctx.fillText(
-        truncatePx(ctx, `${radiant.score}–${dire.score}  •  ${m}:${s.toString().padStart(2, '0')}  •  ${opts.mode}${rankSummary}`, W - 44),
+        truncatePx(ctx, `${scoreText}  •  ${m}:${s.toString().padStart(2, '0')}  •  ${opts.mode}${rankSummary}`, W - 44),
         22,
         58,
     );
@@ -390,7 +398,7 @@ export async function renderMatchScoreboard(
         // Column headers
         ctx.font = 'bold 11px sans-serif';
         ctx.fillStyle = '#6b6b8a';
-        ctx.fillText('K / D / A', cols.kda, top + 20);
+        ctx.fillText(event ? 'DEATHS' : 'K / D / A', cols.kda, top + 20);
         ctx.fillText(detailed ? 'G / X' : 'GPM', cols.gpm, top + 20);
         ctx.fillText(detailed ? 'NET / CS' : 'NET', cols.nw, top + 20);
         if (detailed) {
@@ -480,7 +488,9 @@ export async function renderMatchScoreboard(
             // Pro games run to double-digit assists, which overflowed the spaced
             // form into the GPM column, so the detailed layout packs it tighter.
             ctx.fillText(
-                detailed ? `${p.kills}/${p.deaths}/${p.assists}` : `${p.kills} / ${p.deaths} / ${p.assists}`,
+                event
+                    ? String(p.deaths)
+                    : detailed ? `${p.kills}/${p.deaths}/${p.assists}` : `${p.kills} / ${p.deaths} / ${p.assists}`,
                 cols.kda, midY + 4,
             );
 
@@ -532,8 +542,11 @@ export async function renderMatchScoreboard(
         }
     };
 
-    await drawTeam(radiant, HEADER_H);
-    await drawTeam(dire, HEADER_H + teamBlockH(radiant) + GAP);
+    let teamTop = HEADER_H;
+    for (const team of teams) {
+        await drawTeam(team, teamTop);
+        teamTop += teamBlockH(team) + GAP;
+    }
 
     return canvas.toBuffer('image/png');
 }
@@ -645,7 +658,7 @@ export async function renderScoreboardFromMatch(
     // Pro matches have real org names; pass them through so a TI scoreboard reads
     // "Team Spirit" rather than "Radiant".
     const radiant: ScoreboardTeam = {
-        name: opts.radiantName || match.radiant_team?.name || 'Radiant',
+        name: opts.radiantName || match.radiant_team?.name || (isEventMatch(match) ? 'Party' : 'Radiant'),
         won: !!match.radiant_win, score: match.radiant_score ?? 0,
         players: await Promise.all(radiantPlayers.map(toPlayer)),
     };
@@ -654,14 +667,16 @@ export async function renderScoreboardFromMatch(
         won: !match.radiant_win, score: match.dire_score ?? 0,
         players: await Promise.all(direPlayers.map(toPlayer)),
     };
-    const mode = SCOREBOARD_GAME_MODES[Number(match.game_mode)] || `Mode ${match.game_mode ?? '?'}`;
+    const mode = gameModeName(match.game_mode);
     return renderMatchScoreboard(radiant, dire, {
         matchId: match.match_id,
         durationSec: match.duration,
         mode,
         lobbyRankLabel: ranks?.lobbyRankLabel,
         visibleRankCount: ranks?.visibleRankCount,
+        totalPlayers: (match.players || []).length || undefined,
         detailed: opts.detailed,
+        event: isEventMatch(match),
     });
 }
 

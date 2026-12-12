@@ -21,11 +21,7 @@ import { renderMatchAdvantageGraph, renderMatchScoreboard, ScoreboardPlayer, Sco
 import { APIConstants } from '../constants';
 import { resolveMatchRankDisplay } from './rankDisplayService';
 
-const GAME_MODE_NAMES: Record<number, string> = {
-    0: 'Unknown', 1: 'All Pick', 2: 'Captains Mode', 3: 'Random Draft',
-    4: 'Single Draft', 5: 'All Random', 8: 'Reverse Captains Mode',
-    16: 'Captains Draft', 22: 'All Draft', 23: 'Turbo', 24: 'Mutation',
-};
+import { gameModeName, isEventMatch } from '../utils/gameModes';
 
 const activeAnalysisButtons = new Set<string>();
 
@@ -278,10 +274,14 @@ export function registerInteractionHandler(client: Client, userDataService: User
 
                 const radiantPlayers = match.players.filter((p: any) => p.player_slot < 128);
                 const direPlayers = match.players.filter((p: any) => p.player_slot >= 128);
-                const modeName = GAME_MODE_NAMES[Number(match.game_mode)] || `Mode ${match.game_mode ?? '?'}`;
+                const modeName = gameModeName(match.game_mode);
+                const isEvent = isEventMatch(match);
+                const boardTitle = isEvent
+                    ? `🎉 Event game #${matchId} — ${match.radiant_win ? 'Victory' : 'Defeat'}`
+                    : `Match #${matchId} — ${match.radiant_win ? 'Radiant Victory' : 'Dire Victory'}`;
 
                 const radiantTeam: ScoreboardTeam = {
-                    name: 'Radiant', won: !!match.radiant_win, score: match.radiant_score ?? 0,
+                    name: isEvent ? 'Party' : 'Radiant', won: !!match.radiant_win, score: match.radiant_score ?? 0,
                     players: await Promise.all(radiantPlayers.map(toScoreboardPlayer)),
                 };
                 const direTeam: ScoreboardTeam = {
@@ -300,11 +300,13 @@ export function registerInteractionHandler(client: Client, userDataService: User
                         mode: modeName,
                         lobbyRankLabel: rankDisplay?.lobbyRankLabel,
                         visibleRankCount: rankDisplay?.visibleRankCount,
+                        totalPlayers: match.players.length || undefined,
+                        event: isEvent,
                     });
                     files.push(new AttachmentBuilder(scoreboard, { name: 'scoreboard.png' }));
                     embeds.push(new EmbedBuilder()
                         .setColor(match.radiant_win ? '#66bb6a' : '#ef5350')
-                        .setTitle(`Match #${matchId} — ${match.radiant_win ? 'Radiant Victory' : 'Dire Victory'}`)
+                        .setTitle(boardTitle)
                         .setURL(`https://www.opendota.com/matches/${matchId}`)
                         .setImage('attachment://scoreboard.png')
                         .setTimestamp(new Date(match.start_time * 1000)));
@@ -317,7 +319,7 @@ export function registerInteractionHandler(client: Client, userDataService: User
                     };
                     embeds.push(new EmbedBuilder()
                         .setColor(match.radiant_win ? '#66bb6a' : '#ef5350')
-                        .setTitle(`Match #${matchId} — ${match.radiant_win ? 'Radiant Victory' : 'Dire Victory'}`)
+                        .setTitle(boardTitle)
                         .addFields(
                             { name: `🟢 Radiant ${match.radiant_win ? '👑' : ''}`.trim(), value: radiantTeam.players.map(line).join('\n') || 'N/A', inline: false },
                             { name: `🔴 Dire ${!match.radiant_win ? '👑' : ''}`.trim(), value: direTeam.players.map(line).join('\n') || 'N/A', inline: false },
