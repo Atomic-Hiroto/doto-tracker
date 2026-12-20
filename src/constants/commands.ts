@@ -47,6 +47,8 @@ export enum Commands {
     TREND = "trend",
     HEROES = "heroes",
     COMPARE = "compare",
+    MIDWAY = "midway",
+    MOM = "mom",
     THROW = "throw",
     // Phase 4
     ANALYZE = "analyze",

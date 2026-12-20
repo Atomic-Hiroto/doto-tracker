@@ -24,6 +24,7 @@ const SECTIONS: { name: string; lines: string[] }[] = [
       '`+trend [@user] [kda|gpm|wr]` — performance trend graph',
       '`+heroes [@user]` — most-played heroes & win rates',
       '`+compare @p1 @p2` (or `name vs name`, or just `@p` for you vs them) — side by side, with a verdict on hidden Turbo rank',
+      '`+midway [@p1] [@p2]` (or `+mom`, `name vs name`) — Midway of Madness event stats, alone or side by side',
       '`+throw [@p1] [@p2] [normal] [days=90] [solo|party] [details]` — who throws more? Accepts Steam IDs/links, defaults to Turbo',
       '`+achievements [@user] [all]` — Turbo trophy case or full unlock catalog',
     ],

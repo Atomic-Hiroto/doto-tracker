@@ -216,6 +216,10 @@ export async function handleMessage(message: Message, userDataService: UserDataS
     case Commands.COMPARE:
       await commandHandlers.compare(message, args, userDataService, turboStatsService);
       break;
+    case Commands.MIDWAY:
+    case Commands.MOM:
+      await commandHandlers.midway(message, args, userDataService);
+      break;
     case Commands.THROW:
       await commandHandlers.throwReport(message, args, userDataService);
       break;

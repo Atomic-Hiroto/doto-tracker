@@ -10,7 +10,7 @@ import { safeTyping } from '../utils/channelHelpers';
 import { pullRatingsById, turboSummary } from './turboSummary';
 import { winRateText } from './turboPairings';
 
-interface Target {
+export interface Target {
     discordId?: string;
     steamId: string;
     name: string;
@@ -53,7 +53,7 @@ function verdict(a: Side, b: Side): string {
 }
 
 /** "a vs b", or two tokens; a lone player is compared against whoever asked. */
-function splitVsArgs(args: string[]): [string, string] | [string] | null {
+export function splitVsArgs(args: string[]): [string, string] | [string] | null {
     const raw = args.join(' ').trim();
     const vs = raw.match(/^(.+?)\s+(?:vs|v|versus)\s+(.+)$/i);
     if (vs) return [vs[1].trim(), vs[2].trim()];
@@ -62,7 +62,7 @@ function splitVsArgs(args: string[]): [string, string] | [string] | null {
 }
 
 /** A @mention, a Steam id, or a name the hidden-rank tracker knows. Unregistered players still compare by Steam id. */
-async function resolveTarget(message: Message, query: string, userDataService: UserDataService): Promise<Target | null> {
+export async function resolveTarget(message: Message, query: string, userDataService: UserDataService): Promise<Target | null> {
     const mention = query.match(/^<@!?(\d+)>$/);
     if (mention) {
         const registered = userDataService.getUserByDiscordId(mention[1]);
