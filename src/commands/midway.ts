@@ -43,6 +43,8 @@ async function eventRuns(steamId: string): Promise<{ name?: string; runs: Run[] 
     ]);
     const runs = (matches.data || [])
         .filter((m: any) => m.game_mode === 19 && m.lobby_type === 12 && (m.start_time || 0) >= EVENT_START)
+        // Lobbies that never started (no hero picked, 0 s long) aren't runs: they'd add a fake hero and a fake loss.
+        .filter((m: any) => m.hero_id && m.duration !== 0)
         .map((m: any): Run => ({
             id: m.match_id, t: m.start_time, dur: m.duration || 0, win: Boolean(m.radiant_win) === (m.player_slot < 128),
             hero: m.hero_id, d: m.deaths || 0, lh: m.last_hits || 0, gpm: m.gold_per_min || 0, xpm: m.xp_per_min || 0,
