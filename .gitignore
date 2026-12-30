@@ -22,6 +22,7 @@ dotaConstants.json
 
 # Runtime state written by the bot
 channelData.json
+midwayRuns.json*
 dotaConstants.json
 
 # Local-only files

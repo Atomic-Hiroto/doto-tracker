@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { Message, EmbedBuilder } from 'discord.js';
 import { UserDataService } from '../services/userDataService';
 import { logger } from '../services/loggerService';
@@ -30,15 +31,60 @@ async function heroRates(): Promise<HeroRates | null> {
     } catch (error) {
         logger.warn('midway: hero rates unavailable', error);
     }
-    heroRatesCache = { at: Date.now(), data };
-    return data;
+    // On a failure keep the last good rates and try again in 5 minutes, not 6 hours.
+    if (data) heroRatesCache = { at: Date.now(), data };
+    else heroRatesCache = { at: Date.now() - 6 * 3600_000 + 5 * 60_000, data: heroRatesCache?.data ?? null };
+    return heroRatesCache.data;
 }
 
-async function eventRuns(steamId: string): Promise<{ name?: string; runs: Run[] }> {
+interface PlayerRuns { name?: string; runs: Run[]; at: number; stale?: boolean }
+
+// Each player's last good run list, kept on disk: OpenDota's match list fails for minutes to hours at a time.
+const SAVE_FILE = 'midwayRuns.json';
+const SAVED_WAIT_MS = 12_000; // with a saved list to fall back on, don't sit through OpenDota's slow retries
+let saved: Record<string, PlayerRuns> | null = null;
+function savedRuns(): Record<string, PlayerRuns> {
+    if (saved) return saved;
+    try {
+        saved = fs.existsSync(SAVE_FILE) ? JSON.parse(fs.readFileSync(SAVE_FILE, 'utf8')) : {};
+    } catch (error) {
+        logger.warn('midway: saved runs unreadable, starting fresh', error);
+        saved = {};
+    }
+    return saved!;
+}
+
+async function fetchAndSave(steamId: string): Promise<PlayerRuns> {
+    const fresh: PlayerRuns = { ...await fetchRuns(steamId), at: Date.now() };
+    const all = savedRuns();
+    fresh.name ??= all[steamId]?.name;
+    all[steamId] = fresh;
+    try {
+        fs.writeFileSync(`${SAVE_FILE}.tmp`, JSON.stringify(all));
+        fs.renameSync(`${SAVE_FILE}.tmp`, SAVE_FILE);
+    } catch (error) {
+        logger.warn('midway: could not save runs', error);
+    }
+    return fresh;
+}
+
+/** Fresh runs from OpenDota, or the last saved ones (marked stale) when it fails or is too slow. */
+async function eventRuns(steamId: string): Promise<PlayerRuns> {
+    const old = savedRuns()[steamId];
+    const live = fetchAndSave(steamId);
+    if (!old) return live;
+    let timer: NodeJS.Timeout | undefined;
+    const tooSlow = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SAVED_WAIT_MS); });
+    const fresh = await Promise.race([live.catch(() => null), tooSlow]);
+    clearTimeout(timer);
+    return fresh ?? { ...old, stale: true };
+}
+
+async function fetchRuns(steamId: string): Promise<{ name?: string; runs: Run[] }> {
     const days = Math.ceil((Date.now() / 1000 - EVENT_START) / 86400) + 1;
     const qs = `significant=0&game_mode=19&date=${days}&` + FIELDS.map(f => `project=${f}`).join('&');
     const [profile, matches] = await Promise.all([
-        opendotaClient.get<any>(`/players/${steamId}`),
+        opendotaClient.get<any>(`/players/${steamId}`).catch(() => null), // only used for the name
         opendotaClient.get<any[]>(`/players/${steamId}/matches?${qs}`),
     ]);
     const runs = (matches.data || [])
@@ -50,17 +96,17 @@ async function eventRuns(steamId: string): Promise<{ name?: string; runs: Run[] 
             hero: m.hero_id, d: m.deaths || 0, lh: m.last_hits || 0, gpm: m.gold_per_min || 0, xpm: m.xp_per_min || 0,
         }))
         .sort((x: Run, y: Run) => y.t - x.t);
-    return { name: profile.data?.profile?.personaname, runs };
+    return { name: profile?.data?.profile?.personaname, runs };
 }
 
 interface Summary {
     name: string; steamId: string; runs: Run[]; n: number; wins: number;
     skill: number | null; skillN: number; form: number | null; bestStreak: number;
-    heroesPlayed: number; heroesWon: number; quickLosses: number; hours: number;
+    heroesPlayed: number; heroesWon: number; quickLosses: number; hours: number; staleAt: number | null;
     top: { hero: number; n: number; w: number }[];
 }
 
-function summarize(target: Target, name: string | undefined, runs: Run[], rates: HeroRates | null): Summary {
+function summarize(target: Target, { name, runs, at, stale }: PlayerRuns, rates: HeroRates | null): Summary {
     const n = runs.length;
     const wins = runs.filter(r => r.win).length;
     // What an average player wins with the same heroes since the last patch: the gap is skill (and luck), not hero choice.
@@ -89,6 +135,7 @@ function summarize(target: Target, name: string | undefined, runs: Run[], rates:
         heroesPlayed: byHero.size,
         heroesWon: [...byHero.values()].filter(h => h.w > 0).length,
         quickLosses: runs.filter(r => !r.win && r.dur > 0 && r.dur < 600).length,
+        staleAt: stale ? at : null,
         hours: runs.reduce((s, r) => s + r.dur, 0) / 3600,
         top: [...byHero.values()].sort((x, y) => y.n - x.n || y.w - x.w).slice(0, 3),
     };
@@ -100,10 +147,12 @@ const avg = (runs: Run[], f: (r: Run) => number) => runs.length ? runs.reduce((s
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
 
 async function sideValue(s: Summary): Promise<string> {
-    if (!s.n) return '_No Midway runs found._\nIf they have played, their OpenDota profile may be private ("Expose Public Match Data" off in Dota settings).';
+    const asOf = s.staleAt ? `🕒 OpenDota is down: saved runs from <t:${Math.floor(s.staleAt / 1000)}:R>` : null;
+    if (!s.n) return (asOf ? `${asOf}\n` : '') + '_No Midway runs found._\nIf they have played, their OpenDota profile may be private ("Expose Public Match Data" off in Dota settings).';
     const heroes = await Promise.all(s.top.map(async h => `**${await dotaDataService.getHeroName(h.hero)}** ${h.n} runs · ${h.w}W`));
     const L = s.runs;
     return [
+        asOf,
         `🎪 ${winRateText(s.wins, s.n)} · ${s.wins}W–${s.n - s.wins}L in **${s.n}** runs`,
         s.skill !== null ? `🎯 **${pts(s.skill)} pts** vs their heroes' usual (${s.skillN} runs since the patch)`
             : s.skillN >= 0 ? '🎯 vs heroes\' usual: needs 5+ runs since the patch' : null,
@@ -113,7 +162,9 @@ async function sideValue(s: Summary): Promise<string> {
         `💰 ${Math.round(avg(L, r => r.gpm))} GPM · ${Math.round(avg(L, r => r.xpm))} XPM · ${Math.round(avg(L, r => r.lh))} last hits`,
         `⏱️ ${mmss(avg(L, r => r.dur))} per run · ${s.hours.toFixed(1)} h total`,
         `🦸 Won with ${s.heroesWon} of ${s.heroesPlayed} heroes played`,
-        s.quickLosses ? `💀 ${s.quickLosses} runs lost in the first 10 min` : null,
+        // No win is anywhere near this short, so this only drops losses: a side note, never the main win rate.
+        s.quickLosses ? `💀 ${s.quickLosses} ${s.quickLosses === 1 ? 'run' : 'runs'} lost in the first 10 min`
+            + (s.n > s.quickLosses ? ` (**${pct(s.wins / (s.n - s.quickLosses))}** wins without ${s.quickLosses === 1 ? 'it' : 'them'})` : '') : null,
         '',
         ...heroes,
     ].filter(x => x !== null).join('\n');
@@ -129,10 +180,14 @@ function verdict(a: Summary, b: Summary): string {
     const gap = a.skill - b.skill;
     const luck = 1.96 * Math.sqrt(0.25 / a.skillN + 0.25 / b.skillN);
     const [hi, lo] = gap >= 0 ? [a, b] : [b, a];
+    const lead = Math.abs(gap * 100).toFixed(1);
+    const need = Math.ceil(luck * 100);
+    const fewest = a.skillN <= b.skillN ? a : b;
+    const how = `_Counts how far each player's win rate is above the average player's on the same heroes: ${a.name} ${pts(a.skill)}, ${b.name} ${pts(b.skill)}._`;
     if (Math.abs(gap) <= luck) {
-        return `**Too close to call.** ${hi.name} is ${Math.abs(gap * 100).toFixed(1)} pts ahead on win rate vs their heroes' usual, inside the ±${(luck * 100).toFixed(0)} luck range.`;
+        return `**Too close to call.** ${hi.name} is ahead by ${lead}, but that could be luck: ${fewest.name} has ${fewest.skillN} runs since the patch, so it takes a gap of about ${need} to be sure.\n${how}`;
     }
-    return `**${hi.name}** wins more than their heroes would suggest: ${Math.abs(gap * 100).toFixed(1)} pts ahead of ${lo.name}, beyond the ±${(luck * 100).toFixed(0)} luck range.`;
+    return `**${hi.name} is doing better than ${lo.name}.** The lead is ${lead}, and luck alone rarely makes a gap over ${need}.\n${how}`;
 }
 
 export async function midway(message: Message, args: string[], userDataService: UserDataService) {
@@ -155,7 +210,7 @@ export async function midway(message: Message, args: string[], userDataService: 
     try {
         safeTyping(message.channel);
         const [rates, ...raw] = await Promise.all([heroRates(), ...targets.map(t => eventRuns(t!.steamId))]);
-        const sides = raw.map((r, i) => summarize(targets[i]!, r.name, r.runs, rates));
+        const sides = raw.map((r, i) => summarize(targets[i]!, r, rates));
         const link = `${SITE}/players?a=${sides[0].steamId}${sides[1] ? `&b=${sides[1].steamId}` : ''}`;
         const embed = new EmbedBuilder().setColor('#c2410c').setTimestamp()
             .setFooter({ text: 'Midway of Madness · all difficulties mixed (public data has no difficulty) · OpenDota' });
